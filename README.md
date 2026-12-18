@@ -1,301 +1,269 @@
 # Mini-SIEM
 
-Agent de détection léger pour un serveur Linux (systemd + auditd). Il lit les journaux
-d'authentification et l'audit noyau, repère les événements de sécurité et envoie des
-alertes groupées sur Discord.
+Lightweight detection agent for a Linux server (systemd + auditd). It reads authentication
+logs and kernel audit events, spots security events and sends grouped alerts to Discord.
 
-- **Détection** : connexions et échecs SSH, commandes tapées par un humain, commandes
-  dangereuses et reverse shells (alerte immédiate avec mention), modification de fichiers
-  sensibles (clés SSH, sudoers, shadow, pare-feu, unités systemd, hooks apt), arrêt des
-  services de sécurité.
-- **Anti-désactivation** : autocontrôle d'auditd, alerte si l'audit se tait, dead man's switch
-  externe (healthchecks.io), alerte quand l'agent s'arrête.
-- **Anti-bruit** : agrégation des échecs SSH par IP, digest des commandes tapées, sessions
-  d'automatisation (CI) filtrées.
-- **Simple** : un script Python sans dépendance externe, un service systemd durci
+- **Detection**: SSH logins and failures, commands typed by a human, dangerous commands and
+  reverse shells (immediate alert with mention), changes to sensitive files (SSH keys, sudoers,
+  shadow, firewall, systemd units, apt hooks), security services being stopped.
+- **Tamper resistance**: auditd self-check, alert when auditing goes silent, external dead man's
+  switch (healthchecks.io), alert when the agent stops.
+- **Low noise**: SSH failures aggregated per IP, typed commands sent as a digest, automation (CI)
+  sessions filtered out.
+- **Simple**: one Python script with no external dependency, a hardened systemd service
   (`NoNewPrivileges`, `ProtectSystem=strict`).
 
-Sommaire : [Installation](#installation) · [Ce qui est surveillé](#ce-qui-est-surveille) ·
-[Tester la détection](#tester-la-detection) · [Limites](#ce-qui-est-couvert-et-ce-qui-ne-lest-pas)
+Contents: [Installation](#installation) · [What is monitored](#what-is-monitored) ·
+[Testing detection](#testing-detection) · [Coverage](#what-is-covered-and-what-is-not)
 
-## Anti-desactivation
+## Tamper resistance
 
-| Tentative | Detection |
+| Attempt | Detection |
 |---|---|
-| `systemctl stop/kill siem-agent`, crash | message d'arret (via `curl`, independant de Python) **avec la cause** : arret demande / tue par signal / crash |
-| `systemctl disable` / `mask` | alerte « unite systemd modifiee » (watch recursif sur `/etc/systemd/system`) |
-| `auditctl -D`, `auditctl -e 0`, `systemctl stop auditd` | alerte **immediate** (lignes `CONFIG_CHANGE` / `DAEMON_END`) + **autocontrole** toutes les 60 s (auditd actif, audit active, regle execve, nombre de regles) |
-| auditd qui n'ecrit plus / lecture cassee | autocontrole : aucun evenement d'audit depuis `AUDIT_STALE_SECONDS` (300 s) |
-| agent gele, VPS eteint, reseau coupe | **signal de vie** `HEARTBEAT_DISCORD_URL` : un message (2e salon) edite toutes les 5 min, « dernier signal il y a X min » calcule par Discord -> un silence se voit d'un coup d'oeil ; passe en 🛑 des l'arret de l'agent. Alerte automatique sur absence : optionnel via `HEARTBEAT_URL` (healthchecks.io) ou une tache planifiee externe |
+| `systemctl stop/kill siem-agent`, crash | stop message (sent with `curl`, independent of Python) **with the cause**: requested stop / killed by signal / crash |
+| `systemctl disable` / `mask` | "systemd unit modified" alert (recursive watch on `/etc/systemd/system`) |
+| `auditctl -D`, `auditctl -e 0`, `systemctl stop auditd` | **immediate** alert (`CONFIG_CHANGE` / `DAEMON_END` lines) + **self-check** every 60 s (auditd running, auditing enabled, execve rule present, rule count) |
+| auditd no longer writing / broken reader | self-check: no audit event for `AUDIT_STALE_SECONDS` (300 s) |
+| agent frozen, server down, network cut | **heartbeat** `HEARTBEAT_DISCORD_URL`: one message (second channel) edited every 5 min, "last signal X min ago" computed by Discord, so silence is visible at a glance; switches to 🛑 as soon as the agent stops. Automatic alert on absence: optional via `HEARTBEAT_URL` (healthchecks.io) or an external scheduled job |
 
-**Trous** : l'horodatage du dernier signal reussi est persiste (`heartbeat_last`). Au signal
-suivant (ou au redemarrage), un silence > 2 intervalles + 1 min (`HEARTBEAT_GAP_SECONDS`) est
-signale sur le salon principal avec sa duree et sa cause probable : VPS redemarre (⚠️, via
-`/proc/uptime`), agent arrete (⚠️), sinon agent gele / reseau ou Discord coupe (🚨). Un envoi en
-echec ne fait pas avancer l'horodatage : le trou est signale au retour du reseau, une seule fois.
-Le dernier trou reste affiche dans le message de signal de vie.
+**Gaps**: the timestamp of the last successful heartbeat is persisted (`heartbeat_last`). On the
+next heartbeat (or on restart), a silence longer than 2 intervals + 1 min (`HEARTBEAT_GAP_SECONDS`)
+is reported on the main channel with its duration and likely cause: server rebooted (⚠️, from
+`/proc/uptime`), agent stopped (⚠️), otherwise agent frozen / network or Discord down (🚨). A
+failed send does not move the timestamp forward: the gap is reported once, when the network is
+back. The last gap stays visible in the heartbeat message.
 
-Degradation -> 1 alerte critique, rappel toutes les heures, puis « retablie ».
-Apres `generate-audit-rules.sh`, l'agent est redemarre (nouvelle reference du nombre de regles).
+Degraded monitoring: one critical alert, a reminder every hour, then "restored".
+After `generate-audit-rules.sh`, the agent is restarted (new reference rule count).
 
-## Commandes dangereuses (alerte immediate + mention)
+## Dangerous commands (immediate alert + mention)
 
-Detectees sur chaque `execve` (avec ou sans terminal, y compris dans un conteneur), par categorie :
+Detected on every `execve` (with or without a terminal, including inside a container), by category:
 
-| Categorie | Exemples |
+| Category | Examples |
 |---|---|
-| Reverse shell / execution distante | `bash -i >& /dev/tcp`, `nc -e`, `curl … \| sh`, `base64 -d \| sh` |
-| Destruction de donnees | suppression recursive de `/` ou d'un repertoire systeme, `dd of=/dev/vda`, `mkfs`, `wipefs` |
-| Desactivation de la securite | `ufw disable/reset`, `iptables -F`, `nft flush`, `systemctl stop/disable/mask` auditd, siem-agent, ufw, ssh, tailscaled…, `auditctl -D / -e 0`, `tailscale funnel/down` |
-| Effacement de traces | suppression/vidage d'historique shell ou de `/var/log`, `journalctl --vacuum` |
-| Comptes et privileges | `useradd`, `userdel`, `usermod -aG sudo…`, `passwd`, `chpasswd`, `visudo`, setuid, `chattr +i` |
-| Outil offensif / minage | `nmap`, `masscan`, `hydra`, `sqlmap`, `xmrig`, `stratum+tcp` |
-| Executable en repertoire temporaire | execution depuis `/tmp`, `/dev/shm`, `/var/tmp` ; `chmod +x` ou telechargement vers ces dossiers |
+| Reverse shell / remote execution | `bash -i >& /dev/tcp`, `nc -e`, `curl … \| sh`, `base64 -d \| sh` |
+| Data destruction | recursive deletion of `/` or a system directory, `dd of=/dev/vda`, `mkfs`, `wipefs` |
+| Disabling security | `ufw disable/reset`, `iptables -F`, `nft flush`, `systemctl stop/disable/mask` auditd, siem-agent, ufw, ssh, tailscaled…, `auditctl -D / -e 0`, `tailscale funnel/down` |
+| Covering tracks | deleting or emptying shell history or `/var/log`, `journalctl --vacuum` |
+| Accounts and privileges | `useradd`, `userdel`, `usermod -aG sudo…`, `passwd`, `chpasswd`, `visudo`, setuid, `chattr +i` |
+| Offensive tools / mining | `nmap`, `masscan`, `hydra`, `sqlmap`, `xmrig`, `stratum+tcp` |
+| Executable in a temp directory | running from `/tmp`, `/dev/shm`, `/var/tmp`; `chmod +x` or downloads into these directories |
 
-`sudo X` puis `X` = une seule alerte (fenetre 15 s). Teste sur 40 commandes dangereuses et 36
-commandes legitimes du VPS (nettoyage de `/tmp/…`, `systemctl restart`, `ufw status`, `tailscale serve`…).
-Limite : les builtins du shell (`history -c`, `unset HISTFILE`, redirections `>`) ne font pas
-d'`execve` et echappent a cette detection (les watches de fichiers couvrent les fichiers sensibles).
+`sudo X` followed by `X` = a single alert (15 s window). Tested against 40 dangerous commands and 36
+legitimate server commands (cleaning `/tmp/…`, `systemctl restart`, `ufw status`, `tailscale serve`…).
+Limitation: shell builtins (`history -c`, `unset HISTFILE`, `>` redirections) do not call `execve`
+and escape this detection (file watches cover the sensitive files).
 
 ## Mentions (@everyone)
 
-Les alertes les plus graves portent la mention `MENTION` (defaut `@everyone`) : commande suspecte,
-modification de passwd/shadow/sudoers/authorized_keys/`/root/.ssh`/sshd/UFW/`/etc/profile.d`/
-ancre de deploiement/cosign/credstore, neutralisation de l'audit, surveillance degradee, trou
-inexplique, agent **tue ou plante** (un arret demande n'en porte pas). Jamais sur les Quadlet ni les
-unites systemd, modifies a chaque deploiement CI. `allowed_mentions` est toujours explicite : un texte
-controle par un attaquant (commande tapee contenant `@everyone`) ne peut pas notifier.
+The most severe alerts carry the `MENTION` (default `@everyone`): suspicious command, changes to
+passwd/shadow/sudoers/authorized_keys/`/root/.ssh`/sshd/UFW/`/etc/profile.d`/deployment anchor/
+cosign/credstore, auditing neutralised, degraded monitoring, unexplained gap, agent **killed or
+crashed** (a requested stop carries none). Never on Quadlet files or systemd units, which change
+on every CI deployment. `allowed_mentions` is always explicit: attacker-controlled text (a typed
+command containing `@everyone`) cannot notify anyone.
 
-## Ce qui est surveille
+## What is monitored
 
-- **Connexions SSH** reussies (user, IP, methode) et sessions ouvertes/fermees.
-- **Echecs de login SSH**, agreges par IP sur une fenetre glissante (evite le
-  flood en cas de brute-force).
-- **Commandes sudo** executees.
-- **Reverse shells / commandes suspectes** (`bash -i >&`, `/dev/tcp/`,
-  `nc -e`, `socat exec`, `python -c socket...`, execution depuis `/tmp`,
-  `curl | sh`, etc.) via auditd -> alerte immediate (severite critique).
-- **Toutes les commandes tapees interactivement** (dans un vrai terminal,
-  SSH/tty) sont capturees, mais envoyees sur Discord en **digest groupe par
-  session** toutes les `TYPED_CMD_DIGEST_SECONDS` (20s par defaut) plutot
-  qu'une alerte par commande — voir "Reduction du bruit" ci-dessous. C'est
-  base sur le champ `tty` du log auditd (evenement noyau, pas de polling).
-- **Modifications de fichiers sensibles**: `/etc/passwd`, `/etc/shadow`,
-  `/etc/sudoers`, crontabs, config sshd/UFW/cloudflared, unites systemd,
-  **`authorized_keys`** et **fichiers Quadlet** de chaque site (voir
-  "Contextes de déploiement pris en charge" ci-dessous).
-- Les commandes lancees **sans tty** (cron, services, scripts systeme) sont
-  loguees uniquement en local dans `/var/log/siem-agent/events.log`
-  (rotation automatique) pour eviter le bruit sur Discord — ce ne sont pas
-  des commandes "tapees".
+- **Successful SSH logins** (user, IP, method) and sessions opened/closed.
+- **Failed SSH logins**, aggregated per IP over a sliding window (no flood during a brute force).
+- **sudo commands**.
+- **Reverse shells / suspicious commands** (`bash -i >&`, `/dev/tcp/`, `nc -e`, `socat exec`,
+  `python -c socket...`, execution from `/tmp`, `curl | sh`, etc.) via auditd: immediate alert
+  (critical severity).
+- **Every interactively typed command** (in a real SSH/tty terminal) is captured, but sent to
+  Discord as a **per-session digest** every `TYPED_CMD_DIGEST_SECONDS` (20 s by default) rather
+  than one alert per command; see "Noise reduction" below. It relies on the `tty` field of the
+  auditd log (kernel event, no polling).
+- **Changes to sensitive files**: `/etc/passwd`, `/etc/shadow`, `/etc/sudoers`, crontabs,
+  sshd/UFW/cloudflared config, systemd units, **`authorized_keys`** and **Quadlet files** of each
+  site (see "Supported deployment setups" below).
+- Commands run **without a tty** (cron, services, system scripts) are only logged locally in
+  `/var/log/siem-agent/events.log` (rotated automatically) to keep Discord quiet; they are not
+  "typed" commands.
 
-## Corrections de fond (pas juste du bruit)
+## Root-cause fixes (not just noise)
 
-En creusant la question "est-ce optimise ?", trois problemes reels (pas
-cosmetiques) ont ete corriges :
+Digging into "is this optimised?" surfaced three real (not cosmetic) problems, now fixed:
 
-1. **Attribution cassee pour les process conteneurises.** `auditd` remplit
-   `auid` (utilisateur de connexion) avec le sentinel `4294967295` ("unset")
-   pour tout process sans session de login -- **donc tous les process
-   internes aux conteneurs Quadlet**. Le code faisait
-   `auid or uid`, et comme le sentinel est une chaine non-vide, il l'affichait
-   tel quel au lieu de retomber sur `uid`. Resultat avant fix : une alerte
-   venant d'un conteneur compromis affichait `uid=4294967295` au lieu du vrai
-   utilisateur. Corrige (`effective_uid()`).
-2. **Evasion possible via l'encodage hex d'auditd.** `auditd` encode un
-   argument `execve` en hexadecimal (sans guillemets) des qu'il contient un
-   caractere non imprimable, au lieu de l'ecrire tel quel entre guillemets.
-   Le parsing d'origine ne decodait pas ce cas : un attaquant glissant un
-   caractere de controle dans sa commande de reverse shell la aurait fait
-   apparaitre en hex brut, **contournant silencieusement** tous les regex de
-   detection (qui comparent du texte ASCII). Corrige (`decode_execve_args()`),
-   en verifiant sur la ligne brute si l'argument etait guillemete ou non.
-3. **UID illisibles pour les alertes issues de conteneurs.** Avec Podman
-   rootless, un process *a l'interieur* d'un conteneur a un UID remappe
-   (user namespace, plage `/etc/subuid` de l'`app-SITE` proprietaire) qui ne
-   correspond a aucun compte `/etc/passwd`. Une simple resolution
-   `pwd.getpwuid()` aurait donc echoue a dire "c'est le site blog".
-   `resolve_uid_name()` croise `/etc/passwd` **et** les plages `/etc/subuid`
-   pour attribuer correctement l'alerte au bon site meme depuis l'interieur
-   d'un conteneur.
+1. **Broken attribution for containerised processes.** `auditd` fills `auid` (login user) with
+   the sentinel `4294967295` ("unset") for any process without a login session, **so every
+   process inside a Quadlet container**. The code did `auid or uid`, and since the sentinel is a
+   non-empty string it was shown as is instead of falling back to `uid`. Before the fix, an alert
+   from a compromised container showed `uid=4294967295` instead of the real user. Fixed
+   (`effective_uid()`).
+2. **Possible evasion through auditd's hex encoding.** `auditd` encodes an `execve` argument in
+   hexadecimal (without quotes) as soon as it contains a non-printable character, instead of
+   writing it quoted. The original parser did not decode this case: an attacker slipping a control
+   character into a reverse shell command would have made it appear as raw hex, **silently
+   bypassing** every detection regex (which match ASCII text). Fixed (`decode_execve_args()`), by
+   checking on the raw line whether the argument was quoted.
+3. **Unreadable UIDs for alerts coming from containers.** With rootless Podman, a process *inside*
+   a container has a remapped UID (user namespace, `/etc/subuid` range of the owning `app-SITE`)
+   that matches no `/etc/passwd` account. A plain `pwd.getpwuid()` lookup would therefore fail to
+   say "this is the blog site". `resolve_uid_name()` checks `/etc/passwd` **and** the
+   `/etc/subuid` ranges to attribute the alert to the right site even from inside a container.
 
-## Reduction du bruit
+## Noise reduction
 
-Deux mecanismes limitent le volume de messages Discord sans perdre
-d'information (tout reste dans `events.log`) :
+Two mechanisms limit the number of Discord messages without losing information (everything stays
+in `events.log`):
 
-1. **Digest des commandes tapees** : au lieu d'un message par commande, les
-   commandes d'une meme session sont accumulees puis envoyees en **un seul**
-   message toutes les `TYPED_CMD_DIGEST_SECONDS` (20s par defaut), avec
-   deduplication des repetitions consecutives (`ls (x3)` au lieu de 3
-   lignes). Les commandes **suspectes** (reverse shell) et les evenements
-   critiques (fichiers sensibles, echecs de login) restent, eux, immediats
-   (`FLUSH_INTERVAL_SECONDS`, 5s) — seule l'activite "normale" est lissee.
-2. **Sessions d'automatisation filtrees** : les connexions SSH des
-   utilisateurs `app-<slug>` (deploiements CI, forced-command)
-   n'envoient plus d'alerte "Session ouverte/fermee" sur Discord — chaque
-   deploiement CI ne generait aucune information utile en double message.
-   Ces sessions n'ont de toute facon jamais de tty (donc jamais de digest de
-   commandes) : si un jour l'une d'elles obtient un tty, c'est deja une
-   anomalie captee ailleurs. Prefixe configurable via
-   `AUTOMATION_USER_PREFIXES` (defaut `app-`).
+1. **Typed command digest**: instead of one message per command, commands from the same session
+   are accumulated and sent as **a single** message every `TYPED_CMD_DIGEST_SECONDS` (20 s by
+   default), with consecutive repeats collapsed (`ls (x3)` instead of three lines). **Suspicious**
+   commands (reverse shells) and critical events (sensitive files, failed logins) stay immediate
+   (`FLUSH_INTERVAL_SECONDS`, 5 s); only "normal" activity is smoothed.
+2. **Automation sessions filtered**: SSH sessions of `app-<slug>` users (CI deployments,
+   forced-command) no longer send "session opened/closed" alerts to Discord; each CI deployment
+   only produced duplicate, useless messages. These sessions never have a tty anyway (so never a
+   command digest): if one ever gets a tty, that is an anomaly caught elsewhere. Prefix
+   configurable via `AUTOMATION_USER_PREFIXES` (default `app-`).
 
-## Contextes de déploiement pris en charge
+## Supported deployment setups
 
-L'agent s'adapte à plusieurs configurations courantes :
+The agent adapts to several common setups:
 
-- **SSH restreint** (VPN, bastion ou liste blanche) : quand SSH n'est pas exposé à internet,
-  toute alerte de connexion ou d'échec SSH devient un signal fort.
-- **Comptes de déploiement automatisés** (forced-command, `no-pty`) : sans tty, leurs sessions
-  ne sont jamais signalées comme « commande tapée » ; seules les frappes humaines remontent.
-  Préfixe configurable via `AUTOMATION_USER_PREFIXES`.
-- **Applications derrière un reverse proxy ou un CDN** : le risque résiduel principal est une
-  RCE applicative qui ouvre un reverse shell sortant. La détection par motif sur `execve`
-  (auditd) couvre ce scénario, même quand le trafic sortant n'est pas filtré.
-- **Conteneurs rootless (Podman / Quadlet)** : les `authorized_keys` et fichiers Quadlet de
-  chaque utilisateur applicatif sont découverts par `generate-audit-rules.sh`, qui génère
-  `/etc/audit/rules.d/siem-dynamic.rules`. À relancer après la création d'un nouvel
-  utilisateur applicatif.
+- **Restricted SSH** (VPN, bastion or allow-list): when SSH is not exposed to the internet, any
+  SSH login or failure alert becomes a strong signal.
+- **Automated deployment accounts** (forced-command, `no-pty`): with no tty, their sessions are
+  never reported as "typed commands"; only human keystrokes surface. Prefix configurable via
+  `AUTOMATION_USER_PREFIXES`.
+- **Applications behind a reverse proxy or CDN**: the main residual risk is an application RCE
+  opening an outbound reverse shell. Pattern detection on `execve` (auditd) covers this scenario,
+  even when outbound traffic is not filtered.
+- **Rootless containers (Podman / Quadlet)**: the `authorized_keys` and Quadlet files of each
+  application user are discovered by `generate-audit-rules.sh`, which generates
+  `/etc/audit/rules.d/siem-dynamic.rules`. Run it again after creating a new application user.
 
-## Choix d'architecture (compromis perf)
+## Architecture choices (performance trade-offs)
 
-- `auditd` (kernel-level) plutot que des hooks bash: plus fiable (capture
-  aussi cron, su, scripts), pas de fork supplementaire par commande tapee.
-- Un seul daemon Python (stdlib uniquement, aucune dependance a installer)
-  qui `tail -f`/`journalctl -f` les sources en continu (pas de polling actif).
-- Les alertes sont **groupees** et envoyees toutes les 5s max vers Discord,
-  jamais une requete HTTP par evenement.
-- Le service systemd est borne: `MemoryMax=100M`, `CPUQuota=15%`.
+- `auditd` (kernel level) rather than bash hooks: more reliable (also captures cron, su, scripts),
+  no extra fork per typed command.
+- A single Python daemon (standard library only, nothing to install) that follows the sources
+  with `tail -f` / `journalctl -f` (no active polling).
+- Alerts are **grouped** and sent to Discord at most every 5 s, never one HTTP request per event.
+- The systemd service is capped: `MemoryMax=100M`, `CPUQuota=15%`.
 
 ## Installation
 
-1. Copier ce dossier sur le VPS (`scp -r vps-siem-discord/ user@vps:~/`).
-2. Sur le VPS:
+1. Copy this folder to the server (`scp -r mini-siem/ user@server:~/`).
+2. On the server:
    ```bash
-   cd vps-siem-discord
+   cd mini-siem
    sudo bash install.sh
    ```
-3. Editer `/etc/siem-agent/config.env` et renseigner `DISCORD_WEBHOOK_URL`.
-4. Demarrer le service:
+3. Edit `/etc/siem-agent/config.env` and set `DISCORD_WEBHOOK_URL`.
+4. Start the service:
    ```bash
    sudo systemctl enable --now siem-agent
    ```
-5. Verifier:
+5. Check:
    ```bash
    sudo journalctl -u siem-agent -f
    ```
-   Un message "SIEM agent demarre" doit apparaitre dans le salon Discord
-   cible.
+   A "SIEM agent started" message should appear in the target Discord channel.
 
-## Tester la detection
+## Testing detection
 
-Depuis une session SSH sur le VPS (dans un environnement de test/CTF, pas en
-prod critique):
+From an SSH session on the server (in a test/CTF environment, not critical production):
 
 ```bash
-# Simule un pattern de reverse shell (ne se connecte nulle part si le port
-# n'existe pas, juste pour declencher la detection)
+# Simulates a reverse shell pattern (connects nowhere if the port is not open,
+# it only triggers the detection)
 bash -c 'echo test > /dev/null; nc -e /bin/sh 127.0.0.1 4444' 2>/dev/null || true
 ```
 
-Une alerte critique doit apparaitre sur Discord dans les 5 secondes.
+A critical alert should appear on Discord within 5 seconds.
 
-## Ce qui est couvert (et ce qui ne l'est pas)
+## What is covered (and what is not)
 
-Reponse honnete a "est-ce que tout ce qu'un utilisateur peut faire est
-logue ?" : non, pas *tout*, mais l'essentiel du perimetre pertinent pour un
-petit VPS l'est.
+Honest answer to "is everything a user can do logged?": no, not *everything*, but most of what
+matters for a small server is.
 
-| Categorie | Couvert | Comment |
+| Category | Covered | How |
 |---|---|---|
-| Connexion SSH (succes/echec) | Oui | `journalctl -t sshd` |
-| Session ouverte/fermee (SSH, `su -l`, console) | Oui | `systemd-logind` (source generique, pas seulement SSH) |
-| Commande tapee interactivement (tty) | Oui | `auditd` execve + filtre `tty` |
-| Reverse shell / exec suspect | Oui (heuristique) | patterns regex sur `execve` |
-| `sudo` | Oui | `journalctl -t sudo` |
-| Changement d'utilisateur (`su`) | Oui | capte via `systemd-logind` (session) + l'`execve` de `su` lui-meme si tape en tty |
-| Lancement de service (`systemctl start`) | Partiel | c'est un `execve`, donc en log local ; alerte Discord seulement si tape en tty ou si le service lance quelque chose de suspect |
-| Lecture de `/etc/shadow` | Oui | seul fichier ou la lecture est surveillee (rare et significative) |
-| Lecture d'autres fichiers (`passwd`, configs app, etc.) | **Non** | volontairement exclu — `/etc/passwd` par exemple est lu en continu par des dizaines de process systeme, l'activer noierait tout le reste sous du bruit |
-| Modification de fichiers sensibles (cles, sudoers, cron, configs sshd/UFW/cloudflared/systemd, Quadlet) | Oui | watches `auditd` dedies |
-| RCE "in-process" (le process compromis n'execute jamais de nouvelle commande, ouvre juste un socket directement) | **Non** | angle mort reel : la detection repose sur `execve`, donc un exploit qui fait tout en memoire sans spawner de process echappe a ce SIEM. Le detecter demande de l'audit reseau (syscall `connect`) ou un outil eBPF type Falco — hors du compromis perf choisi ici |
-| Desactivation de la surveillance elle-meme (root tue `siem-agent`/`auditd`) | Partiel | une derniere alerte Discord part au moment de l'arret de `siem-agent` (`ExecStopPost`, independant du process Python) ; mais si l'attaquant coupe `auditd` en amont sans jamais declencher d'evenement suspect, rien ne remonte — c'est une limite inherente a toute supervision locale non off-box en continu |
+| SSH login (success/failure) | Yes | `journalctl -t sshd` |
+| Session opened/closed (SSH, `su -l`, console) | Yes | `systemd-logind` (generic source, not only SSH) |
+| Interactively typed command (tty) | Yes | `auditd` execve + `tty` filter |
+| Reverse shell / suspicious exec | Yes (heuristic) | regex patterns on `execve` |
+| `sudo` | Yes | `journalctl -t sudo` |
+| User switch (`su`) | Yes | caught via `systemd-logind` (session) + the `execve` of `su` itself when typed in a tty |
+| Service start (`systemctl start`) | Partial | it is an `execve`, so logged locally; Discord alert only if typed in a tty or if the service launches something suspicious |
+| Reading `/etc/shadow` | Yes | the only file whose reads are watched (rare and meaningful) |
+| Reading other files (`passwd`, app configs, etc.) | **No** | deliberately excluded: `/etc/passwd`, for example, is read constantly by dozens of system processes and would drown everything else in noise |
+| Changes to sensitive files (keys, sudoers, cron, sshd/UFW/cloudflared/systemd configs, Quadlet) | Yes | dedicated `auditd` watches |
+| In-process RCE (the compromised process never runs a new command, it just opens a socket) | **No** | a real blind spot: detection relies on `execve`, so an exploit that does everything in memory without spawning a process escapes this SIEM. Catching it needs network auditing (`connect` syscall) or an eBPF tool such as Falco, outside the performance budget chosen here |
+| Disabling the monitoring itself (root kills `siem-agent`/`auditd`) | Partial | a last Discord alert is sent when `siem-agent` stops (`ExecStopPost`, independent of the Python process); but if the attacker stops `auditd` first without triggering any suspicious event, nothing surfaces. This is inherent to any local monitoring that is not continuously shipped off-box |
 
-## Autres limites connues
+## Other known limitations
 
-- `auditd` capture les `execve()`, donc les builtins bash purs (`cd`,
-  `export`, alias sans exec) n'apparaissent pas dans le log de commandes.
-  Ce n'est pas un probleme pour la detection de reverse shells (qui font
-  toujours un `execve`), seulement pour un log exhaustif de la frappe.
-- Les patterns de detection sont des heuristiques (regex). Un attaquant qui
-  obfusque fortement sa commande peut passer au travers. Ce n'est pas un
-  IDS complet type Wazuh/OSSEC, mais un filet leger adapte a un petit VPS.
-- Le service tourne en `root` (necessaire pour lire `audit.log` et les logs
-  systemd de `sshd`), avec un durcissement systemd (`ProtectSystem=strict`,
-  `NoNewPrivileges`, etc.) pour limiter la surface.
-- `ExecStopPost` se declenche a **chaque** arret, y compris un redemarrage
-  automatique apres crash (`Restart=on-failure`) : une sequence "arrete puis
-  redemarre" en quelques secondes est normale en cas de crash isole, pas
-  forcement une compromission.
+- `auditd` captures `execve()` calls, so pure bash builtins (`cd`, `export`, aliases without exec)
+  do not show up in the command log. This does not affect reverse shell detection (which always
+  calls `execve`), only an exhaustive keystroke log.
+- Detection patterns are heuristics (regex). An attacker who heavily obfuscates a command can slip
+  through. This is not a full IDS like Wazuh/OSSEC, but a lightweight safety net for a small
+  server.
+- The service runs as `root` (required to read `audit.log` and the systemd logs of `sshd`), with
+  systemd hardening (`ProtectSystem=strict`, `NoNewPrivileges`, etc.) to limit the attack surface.
+- `ExecStopPost` fires on **every** stop, including an automatic restart after a crash
+  (`Restart=on-failure`): a "stopped then restarted" sequence within seconds is normal for an
+  isolated crash, not necessarily a compromise.
 
-## Aller plus loin (si besoin un jour)
+## Going further
 
-Si le besoin grandit, des outils dedies existent (Wazuh, Falco, OSSEC) avec
-bien plus de regles et une communaute de signatures a jour — mais ils sont
-nettement plus lourds en ressources, ce qui ne correspondait pas a la
-contrainte de perf du VPS actuel.
+If needs grow, dedicated tools exist (Wazuh, Falco, OSSEC) with far more rules and a community
+keeping signatures up to date, but they are much heavier on resources, which did not fit the
+performance constraint of a small server.
 
-### Option architecture : brancher directement sur le dispatcher auditd
+### Architecture option: plugging directly into the auditd dispatcher
 
-Actuellement, `audit_tailer()` fait `tail -F /var/log/audit/audit.log` : auditd
-ecrit sur disque, on relit ce fichier en continu. Ca fonctionne bien (I/O
-quasi nulle, `tail -F` est deja base sur inotify) mais il existe une methode
-plus directe : auditd sait **dispatcher les evenements en temps reel** a un
-programme externe via `/etc/audit/plugins.d/` (le paquet `audispd-plugins`
-deja installe le permet), sans passer par le disque. Ca supprimerait
-l'aller-retour disque pour chaque evenement et reduirait un peu la latence.
+Today, `audit_tailer()` runs `tail -F /var/log/audit/audit.log`: auditd writes to disk and the
+file is read continuously. It works well (near-zero I/O, `tail -F` already uses inotify), but
+there is a more direct way: auditd can **dispatch events in real time** to an external program
+through `/etc/audit/plugins.d/` (the `audispd-plugins` package allows it), without going through
+the disk. That would remove the disk round trip for each event and slightly reduce latency.
 
-Pas implemente ici car : ca transforme le daemon en deux process couples
-(un plugin gere par auditd + le daemon principal relies par un socket),
-pour un gain marginal sur un VPS a 2 sites avec un volume d'`execve` deja
-tres faible — plus de pieces mobiles pour un benefice qui ne se justifie pas
-a cette echelle. Si le volume d'evenements grossit significativement un
-jour (beaucoup plus de sites, gros trafic), ca vaudra le coup d'y revenir.
+Not implemented here because it turns the daemon into two coupled processes (a plugin managed by
+auditd plus the main daemon, linked by a socket) for a marginal gain on a small server with a very
+low `execve` volume: more moving parts for a benefit that is not justified at this scale. If the
+event volume grows significantly one day, it will be worth revisiting.
 
-## Historique
+## Changelog
 
-### 29/09/2026 : revue avant la première installation
+### 2026-09-29: review before the first installation
 
-Corrections testées sur Debian 13 / OpenSSH 10 :
+Fixes tested on Debian 13 / OpenSSH 10:
 
-- **SSH invisible** : OpenSSH >= 9.8 journalise les authentifications sous `sshd-session`
-  (plus `sshd`) -> l'agent suit desormais les deux identifiants.
-- **Echecs SSH** : les mots de passe etant desactives, les echecs reels sont `Invalid user`,
-  cle refusee (`Failed publickey`), `Connection closed by invalid/authenticating user`,
-  `maximum authentication attempts` -> tous reconnus (plus seulement `Failed password`).
-- **Nouvelles surveillances** : `/root/.ssh`, hooks apt (`/etc/apt/apt.conf.d`,
-  `sources.list.d`), `/etc/profile.d`, `/usr/local/sbin` (ancre de deploiement vps-monitor),
-  `cosign`, `/etc/credstore`, config Tailscale, et les unites systemd utilisateur
-  `~/.config/systemd/user`.
-- **Audit jamais traite** : l'agent attendait la ligne `type=EOE` pour traiter un evenement,
-  mais auditd ne l'ecrit pas dans `audit.log` -> aucune commande suspecte, commande tapee ni
-  modification de fichier n'etait jamais signalee. Un evenement est desormais cloture sur
-  `PROCTITLE` (derniere ligne d'un syscall) ou a l'arrivee de l'evenement suivant.
-- **Envoi Discord bloque** : Cloudflare (devant Discord) rejette le User-Agent par defaut de
-  Python (`403 error code: 1010`) -> toutes les alertes etaient perdues. User-Agent explicite ;
-  chaque envoi reussi est journalise (`discord: N message(s) envoye(s)`).
-- **Alerte d'arret jamais envoyee** : `stop_notify.sh` ecrivait l'emoji en `\xF0\x9F...` dans une
-  chaine bash -> JSON invalide, rejete, echec masque par `|| true`. JSON desormais genere par
-  `python3 json.dumps`, echecs traces via `logger`, cause d'arret incluse.
-- **Bruit** (alerte-fatigue) :
-  - une modification de fichier surveille = une rafale d'appels systeme (`sed -i` : temporaire,
-    rename, chown) -> regroupee en **une** alerte par (type de fichier, utilisateur) et par
-    fenetre de `FILE_WATCH_DIGEST_SECONDS` (10 s), avec les fichiers reels et les outils ;
-  - lectures de `/etc/shadow` par `unix_chkpwd` / `sshd-session` (chaque sudo et connexion) :
-    journal local seulement ; toute autre lecture/ecriture reste critique ;
-  - « Commandes tapees » : seulement si le parent est un **shell interactif** (lu dans /proc) ;
-    les commandes de scripts, de `$(...)` et des helpers PAM ne polluent plus le digest
-    (elles restent dans `events.log`, et la detection des commandes suspectes s'y applique).
-- **Installation** : Debian 13 n'installe plus `cron` -> `/etc/crontab` et `/var/spool/cron`
-  absents ; auditd aurait refuse ces regles. `install.sh` ne charge que les chemins presents
-  et verifie que la regle `execve` est bien active.
+- **Invisible SSH**: OpenSSH >= 9.8 logs authentications under `sshd-session` (no longer `sshd`),
+  so the agent now follows both identifiers.
+- **SSH failures**: with passwords disabled, real failures are `Invalid user`, rejected key
+  (`Failed publickey`), `Connection closed by invalid/authenticating user`,
+  `maximum authentication attempts`; all are now recognised (not only `Failed password`).
+- **New watches**: `/root/.ssh`, apt hooks (`/etc/apt/apt.conf.d`, `sources.list.d`),
+  `/etc/profile.d`, `/usr/local/sbin` (vps-monitor deployment anchor), `cosign`,
+  `/etc/credstore`, Tailscale config, and user systemd units in `~/.config/systemd/user`.
+- **Audit never processed**: the agent waited for the `type=EOE` line to process an event, but
+  auditd does not write it to `audit.log`, so no suspicious command, typed command or file change
+  was ever reported. An event is now closed on `PROCTITLE` (last line of a syscall) or when the
+  next event arrives.
+- **Discord sends blocked**: Cloudflare (in front of Discord) rejects Python's default User-Agent
+  (`403 error code: 1010`), so every alert was lost. Explicit User-Agent; each successful send is
+  logged (`discord: N message(s) sent`).
+- **Stop alert never sent**: `stop_notify.sh` wrote the emoji as `\xF0\x9F...` in a bash string,
+  producing invalid JSON that was rejected, with the failure hidden by `|| true`. JSON is now
+  generated by `python3 json.dumps`, failures are traced through `logger`, and the stop cause is
+  included.
+- **Noise** (alert fatigue):
+  - one change to a watched file = a burst of syscalls (`sed -i`: temp file, rename, chown), now
+    grouped into **one** alert per (file type, user) and per `FILE_WATCH_DIGEST_SECONDS` window
+    (10 s), with the real files and tools;
+  - reads of `/etc/shadow` by `unix_chkpwd` / `sshd-session` (every sudo and login): local log
+    only; any other read or write stays critical;
+  - "Typed commands": only when the parent is an **interactive shell** (read from /proc);
+    commands from scripts, `$(...)` and PAM helpers no longer pollute the digest (they stay in
+    `events.log`, and suspicious command detection still applies to them).
+- **Installation**: Debian 13 no longer installs `cron`, so `/etc/crontab` and `/var/spool/cron`
+  are missing and auditd would have refused those rules. `install.sh` only loads existing paths
+  and checks that the `execve` rule is active.
