@@ -1,0 +1,28 @@
+[Unit]
+Description=Mini-SIEM VPS -> Discord webhook
+After=network-online.target auditd.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /opt/siem-agent/siem_agent.py
+ExecStopPost=/opt/siem-agent/stop_notify.sh
+Restart=on-failure
+RestartSec=5
+User=root
+
+# Limites de ressources (compromis perf demande par l'utilisateur)
+MemoryMax=100M
+CPUQuota=15%
+
+# Durcissement (le service tourne en root pour lire audit.log/journald,
+# mais on restreint le reste de la surface)
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/var/log/siem-agent
+ReadOnlyPaths=/var/log/audit /etc/siem-agent
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,51 @@
+# Regles auditd pour le mini-SIEM.
+# Installees dans /etc/audit/rules.d/siem.rules puis chargees via augenrules --load.
+#
+# On garde volontairement un perimetre reduit (execve + quelques fichiers
+# sensibles) pour rester leger en CPU/IO sur un petit VPS.
+
+# Fichiers sensibles
+-w /etc/passwd -p wa -k passwd_changes
+# /etc/shadow : ecriture ET lecture (rare et significatif, contrairement a
+# /etc/passwd qui est lu en continu par des dizaines de process systeme --
+# on n'active PAS la lecture dessus, ce serait pur bruit).
+-w /etc/shadow -p rwa -k shadow_changes
+-w /etc/sudoers -p wa -k sudoers_changes
+-w /etc/sudoers.d/ -p wa -k sudoers_changes
+-w /etc/crontab -p wa -k cron_changes
+-w /etc/cron.d/ -p wa -k cron_changes
+-w /var/spool/cron/ -p wa -k cron_changes
+
+# Serveurs a conteneurs rootless (Podman / Quadlet) :
+# le modele de securite repose entierement sur ces fichiers, ce sont les
+# vecteurs de persistance/detournement les plus probables en cas de compromission.
+-w /etc/ssh/sshd_config.d/99-hardening.conf -p wa -k sshd_config_changes
+-w /etc/ufw/user.rules -p wa -k ufw_changes
+-w /etc/ufw/user6.rules -p wa -k ufw_changes
+-w /etc/cloudflared/config.yml -p wa -k cloudflared_changes
+-w /etc/systemd/system/ -p wa -k systemd_unit_changes
+
+# Vecteurs de persistance ajoutés (audit du 29/09) :
+# - /root/.ssh n'est pas couvert par la boucle /home/* de generate-audit-rules.sh
+-w /root/.ssh/ -p wa -k root_ssh_changes
+# - hooks apt (DPkg::Post-Invoke…) exécutés en root à chaque unattended-upgrade
+-w /etc/apt/apt.conf.d/ -p wa -k apt_hook_changes
+-w /etc/apt/sources.list.d/ -p wa -k apt_hook_changes
+# - scripts exécutés à chaque login
+-w /etc/profile.d/ -p wa -k profile_changes
+# - chaîne de déploiement vps-monitor : ancre de confiance + vérificateur de signature
+-w /usr/local/sbin/ -p wa -k deploy_anchor_changes
+-w /usr/local/bin/cosign -p wa -k cosign_changes
+# - secrets systemd (ImportCredential=)
+-w /etc/credstore/ -p wa -k credstore_changes
+-w /etc/default/tailscaled -p wa -k tailscale_changes
+
+# Watches dynamiques par utilisateur (authorized_keys, fichiers Quadlet) :
+# generes automatiquement dans siem-dynamic.rules par generate-audit-rules.sh,
+# car les chemins (/home/app-SITE/...) dependent des sites provisionnes.
+
+# Toute execution de commande (necessaire pour detecter reverse shells /
+# exec suspects). C'est la regle la plus couteuse mais reste raisonnable
+# sur un VPS perso (pas un serveur a tres fort trafic de process).
+-a always,exit -F arch=b64 -S execve -k exec_watch
+-a always,exit -F arch=b32 -S execve -k exec_watch

@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+config.env
+*.env
+!config.env.example
+*.log
